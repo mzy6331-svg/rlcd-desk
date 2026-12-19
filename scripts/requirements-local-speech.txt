@@ -1,0 +1,4 @@
+# CPU-only speech recognition; keep this separate from the Codex voice environment.
+sherpa-onnx==2.0.1
+sherpa-onnx-core==2.0.1
+numpy==2.5.4

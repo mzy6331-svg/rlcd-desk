@@ -1,0 +1,83 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const {spawn}=require('node:child_process');
+const fs=require('node:fs');
+const path=require('node:path');
+const net=require('node:net');
+const {chromium}=require('playwright');
+const root=path.resolve(__dirname,'..');
+const delay=ms=>new Promise(r=>setTimeout(r,ms));
+
+test('desktop UI reads live information and safely requests supported applications',{timeout:60000},async()=>{
+  const dll=process.env.DESK_BRIDGE_DLL||path.join(root,'.local/desktop-tests/Desk.Bridge.dll');
+  assert.ok(fs.existsSync(dll),'Build Desk.Bridge into .local/desktop-tests or set DESK_BRIDGE_DLL.');
+  const listener=net.createServer();await new Promise(r=>listener.listen(0,'127.0.0.1',r));
+  const port=listener.address().port;await new Promise(r=>listener.close(r));
+  const fixture=fs.mkdtempSync(path.join(root,'.local/desktop-ui-'));
+  fs.mkdirSync(path.join(fixture,'.local'));
+  fs.writeFileSync(path.join(fixture,'.local/settings.json'),JSON.stringify({port}));
+  const child=spawn(path.join(root,'.tools/dotnet/dotnet.exe'),[dll,'--root',fixture,'--no-tray'],{windowsHide:true,stdio:'ignore'});
+  const base=`http://127.0.0.1:${port}`;
+  let browser;
+  try {
+    for(let i=0;i<100;i++){try{if((await fetch(base+'/api/health')).ok)break;}catch{}await delay(100);}
+    browser=await chromium.launch({channel:'msedge',headless:true});
+    const page=await browser.newPage({viewport:{width:1280,height:1050}}),errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    // Serve the edited UI while the separate bridge fixture supplies its usual services.
+    await page.route(base+'/',route=>route.fulfill({contentType:'text/html',body:fs.readFileSync(path.join(root,'src/Desk.Bridge/wwwroot/index.html'))}));
+    await page.route('**/desktop.js',route=>route.fulfill({contentType:'text/javascript',body:fs.readFileSync(path.join(root,'src/Desk.Bridge/wwwroot/desktop.js'))}));
+    let contextReads=0,appReads=0,failContext=false,failApps=false;
+    const context={time:'2026-10-02T01:02:03Z',dateLabel:'2026年10月2日 星期五',timeZone:'Asia/Shanghai',weather:{city:'中山',temperature:30.4,humidity:73,condition:'多云',updatedAt:'2026-10-02T00:59:00Z',stale:false},music:{title:'心在跳',artist:'黎明',connected:true,playing:true,positionMs:83000,durationMs:260000},metrics:{cpuPercent:4}};
+    const applications=[{id:'wechat',name:'微信',available:false,detail:'未找到，请先安装微信'},{id:'netease',name:'网易云音乐',available:true,detail:'已安装'},{id:'edge',name:'Edge 浏览器',available:true,detail:'已安装'},{id:'chatgpt',name:'ChatGPT',available:true,detail:'使用 ChatGPT 网页入口'}];
+    await page.route('**/api/desktop/context',async route=>{contextReads++;await route.fulfill(failContext?{status:503,json:{error:'电脑助手暂不可用'}}:{json:context});});
+    await page.route('**/api/applications',async route=>{appReads++;await route.fulfill(failApps?{status:503,json:{error:'无法检查应用'}}:{json:applications});});
+    const opened=[];
+    await page.route('**/api/applications/*/open',async route=>{
+      const request=route.request(),id=new URL(request.url()).pathname.split('/')[3];
+      assert.equal(request.method(),'POST');assert.equal(request.headers()['x-desk-client'],'preview');
+      assert.ok(['wechat','netease','edge','chatgpt'].includes(id));opened.push(id);
+      await route.fulfill(id==='netease'?{status:502,json:{error:'网易云音乐启动失败，请稍后重试。'}}:{json:{status:`${applications.find(app=>app.id===id).name}已打开。`}});
+    });
+    await page.goto(base+'/#desktop-settings');
+    await page.waitForFunction(()=>document.getElementById('desktop-song').textContent==='心在跳');
+    assert.equal(await page.locator('#desktop-date').innerText(),'2026年10月2日 星期五');
+    assert.match(await page.locator('#desktop-clock').innerText(),/^09:02:\d{2}$/);
+    assert.match(await page.locator('#desktop-weather').innerText(),/中山 · 多云 · 30°C · 湿度 73%/);
+    assert.match(await page.locator('#desktop-weather-status').innerText(),/08:59:00/);
+    assert.equal(await page.locator('#desktop-artist').innerText(),'黎明');
+    assert.equal(await page.locator('#desktop-playback').innerText(),'正在播放 · 01:23 / 04:20');
+    assert.equal(await page.locator('#desktop-open-wechat').isDisabled(),true);
+    assert.match(await page.locator('#desktop-app-details').innerText(),/微信：未找到/);
+    assert.match(await page.locator('#desktop-app-details').innerText(),/ChatGPT：使用 ChatGPT 网页入口/);
+    const before=await page.locator('#desktop-clock').innerText();
+    await page.waitForFunction(old=>document.getElementById('desktop-clock').textContent!==old,before);
+    assert.equal(appReads,1,'Per-second clock ticks must not repeatedly discover installed applications.');
+    await page.waitForTimeout(5100);
+    assert.ok(contextReads>=2,'Live context should refresh periodically.');assert.equal(appReads,1);
+    await page.locator('#desktop-open-edge').click();await page.waitForFunction(()=>document.getElementById('desktop-open-message').textContent==='Edge 浏览器已打开。');
+    await page.locator('#desktop-open-chatgpt').click();await page.waitForFunction(()=>document.getElementById('desktop-open-message').textContent==='ChatGPT已打开。');
+    await page.locator('#desktop-open-netease').click();await page.waitForFunction(()=>document.getElementById('desktop-open-message').textContent.includes('启动失败'));
+    assert.equal(await page.locator('#desktop-open-edge').isDisabled(),false);
+    context.weather.stale=true;context.music.connected=false;applications[0].available=true;applications[0].detail='已安装';
+    await page.locator('#desktop-refresh').click();await page.waitForFunction(()=>document.getElementById('desktop-song').textContent==='等待网易云连接');
+    assert.match(await page.locator('#desktop-weather-status').innerText(),/已过期/);
+    assert.equal(await page.locator('#desktop-artist').innerText(),'');
+    assert.equal(await page.locator('#desktop-open-wechat').isDisabled(),false);
+    await page.locator('#desktop-open-wechat').click();await page.waitForFunction(()=>document.getElementById('desktop-open-message').textContent==='微信已打开。');
+    assert.deepEqual(opened,['edge','chatgpt','netease','wechat']);
+    failContext=true;failApps=true;
+    await page.locator('#desktop-refresh').click();await page.waitForFunction(()=>document.getElementById('desktop-status').textContent.includes('信息更新失败'));
+    assert.match(await page.locator('#desktop-status').innerText(),/可能已过期/);
+    assert.match(await page.locator('#desktop-app-details').innerText(),/无法检查应用/);
+    for(const id of ['wechat','netease','edge','chatgpt'])assert.equal(await page.locator(`#desktop-open-${id}`).isDisabled(),true);
+    assert.equal(await page.locator('#desktop-refresh').isDisabled(),false);
+    failContext=false;failApps=false;context.music.connected=true;context.music.playing=false;
+    await page.locator('#desktop-refresh').click();await page.waitForFunction(()=>document.getElementById('desktop-playback').textContent.startsWith('已暂停'));
+    await page.locator('#desktop-settings').screenshot({path:path.join(root,'.local/desktop-info-desktop.png')});
+    await page.setViewportSize({width:390,height:844});await page.locator('#desktop-settings').scrollIntoViewIfNeeded();
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    await page.locator('#desktop-settings').screenshot({path:path.join(root,'.local/desktop-info-mobile.png')});
+    assert.deepEqual(errors,[]);
+  } finally {await browser?.close();child.kill();}
+});

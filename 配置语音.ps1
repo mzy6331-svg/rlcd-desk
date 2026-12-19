@@ -1,0 +1,1 @@
+﻿& (Join-Path $PSScriptRoot 'scripts\Configure-Speech.ps1')

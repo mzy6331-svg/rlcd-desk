@@ -1,0 +1,6 @@
+include_guard(GLOBAL)
+function(add_prebuilt_library target_name lib_path)
+    get_filename_component(lib_path "${lib_path}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+    string(REPLACE "${DESK_REAL_FIRMWARE_DIR}/" "${DESK_ASCII_FIRMWARE_DIR}/" lib_path "${lib_path}")
+    _add_prebuilt_library(${target_name} "${lib_path}" ${ARGN})
+endfunction()

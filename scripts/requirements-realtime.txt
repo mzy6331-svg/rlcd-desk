@@ -1,0 +1,3 @@
+# Validated on Windows / Python 3.12 with the project's official Codex CLI.
+aiortc==1.14.0
+av==16.1.0

@@ -1,0 +1,11 @@
+.tools/
+.local/
+**/bin/
+**/obj/
+**/build/
+**/managed_components/
+**/sdkconfig.old
+firmware/sdkconfig
+**/node_modules/
+*.user
+*.log
